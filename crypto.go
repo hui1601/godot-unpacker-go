@@ -5,6 +5,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/md5"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -154,4 +155,76 @@ func decryptGodotEncryptedBytes(data, key []byte, expectedPlaintextLength uint64
 		return nil, err
 	}
 	return decryptGodotEncrypted(header, ciphertext, key, &expectedPlaintextLength)
+}
+
+func encryptGodotEncrypted(plaintext, key []byte) ([]byte, error) {
+	if len(key) != decryptionKeySize {
+		return nil, errors.New("encryption key must be 32 bytes")
+	}
+	digest := md5.Sum(plaintext)
+	var out bytes.Buffer
+	if err := writeGodotEncryptedStream(&out, bytes.NewReader(plaintext), uint64(len(plaintext)), digest[:], key); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+// writeGodotEncryptedStream writes the PCK FileAccessEncrypted stream format:
+// MD5 + uint64 plaintext length + IV + AES-256-CFB ciphertext padded to 16 bytes.
+func writeGodotEncryptedStream(w io.Writer, r io.Reader, plaintextLength uint64, digest, key []byte) error {
+	if len(key) != decryptionKeySize {
+		return errors.New("encryption key must be 32 bytes")
+	}
+	if len(digest) != md5.Size {
+		return errors.New("invalid plaintext digest")
+	}
+	paddedLength, err := paddedAESLength(plaintextLength)
+	if err != nil {
+		return err
+	}
+	iv := make([]byte, aesBlockSize)
+	if _, err := rand.Read(iv); err != nil {
+		return fmt.Errorf("generating encryption IV: %w", err)
+	}
+
+	header := make([]byte, 0, godotEncryptedHeaderSize)
+	header = append(header, digest...)
+	header = binary.LittleEndian.AppendUint64(header, plaintextLength)
+	header = append(header, iv...)
+	if err := writeAll(w, header); err != nil {
+		return fmt.Errorf("writing encrypted header: %w", err)
+	}
+
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return err
+	}
+	stream := cipher.NewCFBEncrypter(block, iv)
+	plainBuf := make([]byte, 32*1024)
+	cipherBuf := make([]byte, len(plainBuf))
+	remaining := plaintextLength
+	for remaining > 0 {
+		chunk := len(plainBuf)
+		if uint64(chunk) > remaining {
+			chunk = int(remaining)
+		}
+		if _, err := io.ReadFull(r, plainBuf[:chunk]); err != nil {
+			return fmt.Errorf("reading plaintext for encryption: %w", err)
+		}
+		stream.XORKeyStream(cipherBuf[:chunk], plainBuf[:chunk])
+		if err := writeAll(w, cipherBuf[:chunk]); err != nil {
+			return fmt.Errorf("writing encrypted data: %w", err)
+		}
+		remaining -= uint64(chunk)
+	}
+
+	padding := int(paddedLength - plaintextLength)
+	if padding > 0 {
+		zeros := make([]byte, padding)
+		stream.XORKeyStream(cipherBuf[:padding], zeros)
+		if err := writeAll(w, cipherBuf[:padding]); err != nil {
+			return fmt.Errorf("writing encrypted padding: %w", err)
+		}
+	}
+	return nil
 }

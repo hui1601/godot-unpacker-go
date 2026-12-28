@@ -49,9 +49,23 @@ var (
 	mp3FrameSync = []byte{0xff, 0xfb}
 )
 
+type cliMode int
+
+const (
+	modeUnpack cliMode = iota
+	modePack
+)
+
+const cliUsage = `usage:
+  godot-unpacker [-key <key>] <pck file>
+  godot-unpacker pack [-key <key>] [-version <0-4>] [-engine <major.minor.patch>] [-align <bytes>] [-encrypt-dir] [-encrypt-files] <input dir> <output pck>`
+
 type cliOptions struct {
-	pckPath string
-	key     []byte
+	mode       cliMode
+	inputPath  string
+	outputPath string
+	key        []byte
+	pack       packOptions
 }
 
 func main() {
@@ -60,36 +74,112 @@ func main() {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
-	if err := unpackInput(options.pckPath, exportDir, options.key); err != nil {
+	if options.mode == modePack {
+		err = packDirectory(options.inputPath, options.outputPath, options.pack)
+	} else {
+		err = unpackInput(options.inputPath, exportDir, options.key)
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
 }
 
 func parseCLIOptions(args []string) (cliOptions, error) {
+	if len(args) > 0 && args[0] == "pack" {
+		return parsePackCLIOptions(args[1:])
+	}
+	if len(args) > 0 && args[0] == "unpack" {
+		args = args[1:]
+	}
+	return parseUnpackCLIOptions(args)
+}
+
+func parseUnpackCLIOptions(args []string) (cliOptions, error) {
 	var keyText string
 	flags := flag.NewFlagSet("godot-unpacker", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	flags.StringVar(&keyText, "key", "", "PCK decryption key (64 hex characters or base64)")
 	flags.StringVar(&keyText, "k", "", "alias for -key")
 	if err := flags.Parse(args); err != nil {
-		return cliOptions{}, fmt.Errorf("%w\nusage: godot-unpacker [-key <key>] <pck file>", err)
+		return cliOptions{}, fmt.Errorf("%w\n%s", err, cliUsage)
 	}
 	if flags.NArg() != 1 {
-		return cliOptions{}, errors.New("usage: godot-unpacker [-key <key>] <pck file>")
+		return cliOptions{}, errors.New(cliUsage)
 	}
 
+	key, err := resolveCLIKey(keyText)
+	if err != nil {
+		return cliOptions{}, err
+	}
+	return cliOptions{mode: modeUnpack, inputPath: flags.Arg(0), key: key}, nil
+}
+
+func parsePackCLIOptions(args []string) (cliOptions, error) {
+	defaults := defaultPackOptions()
+	var keyText, engineText string
+	var version uint
+	var alignment uint64
+	var encryptDirectory, encryptFiles bool
+
+	flags := flag.NewFlagSet("godot-unpacker pack", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	flags.StringVar(&keyText, "key", "", "PCK encryption key (64 hex characters or base64)")
+	flags.StringVar(&keyText, "k", "", "alias for -key")
+	flags.UintVar(&version, "version", uint(defaults.version), "PCK format version (0-4)")
+	flags.StringVar(&engineText, "engine", "", "engine version major.minor[.patch]")
+	flags.Uint64Var(&alignment, "align", defaults.alignment, "file data alignment in bytes")
+	flags.BoolVar(&encryptDirectory, "encrypt-dir", false, "encrypt the PCK directory (requires -key)")
+	flags.BoolVar(&encryptFiles, "encrypt-files", false, "encrypt PCK files (requires -key)")
+	if err := flags.Parse(args); err != nil {
+		return cliOptions{}, fmt.Errorf("%w\n%s", err, cliUsage)
+	}
+	if flags.NArg() != 2 {
+		return cliOptions{}, errors.New(cliUsage)
+	}
+	if version > packFormatVersionV4 {
+		return cliOptions{}, fmt.Errorf("unsupported PCK format version %d", version)
+	}
+
+	options := packOptions{
+		version:          uint32(version),
+		engineVersion:    defaultEngineVersion(uint32(version)),
+		alignment:        alignment,
+		encryptDirectory: encryptDirectory,
+		encryptFiles:     encryptFiles,
+	}
+	if engineText != "" {
+		engineVersion, err := parseEngineVersion(engineText)
+		if err != nil {
+			return cliOptions{}, err
+		}
+		options.engineVersion = engineVersion
+	}
+	key, err := resolveCLIKey(keyText)
+	if err != nil {
+		return cliOptions{}, err
+	}
+	options.key = key
+	if err := validatePackOptions(options); err != nil {
+		return cliOptions{}, err
+	}
+	return cliOptions{
+		mode:       modePack,
+		inputPath:  flags.Arg(0),
+		outputPath: flags.Arg(1),
+		key:        key,
+		pack:       options,
+	}, nil
+}
+
+func resolveCLIKey(keyText string) ([]byte, error) {
 	if keyText == "" {
 		keyText = os.Getenv(envScriptEncryptionKey)
 	}
 	if keyText == "" {
 		keyText = os.Getenv(envPCKKey)
 	}
-	key, err := parseDecryptionKey(keyText)
-	if err != nil {
-		return cliOptions{}, err
-	}
-	return cliOptions{pckPath: flags.Arg(0), key: key}, nil
+	return parseDecryptionKey(keyText)
 }
 
 func exportPath(outputDir, packPath string) string {
