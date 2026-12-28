@@ -60,7 +60,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
-	if err := unpackPackWithKey(options.pckPath, exportDir, options.key); err != nil {
+	if err := unpackInput(options.pckPath, exportDir, options.key); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
@@ -119,6 +119,16 @@ func unpackDerivedResource(path string, data []byte) error {
 		return unpackImageResource(path, data)
 	case strings.HasSuffix(path, ".mp3str"):
 		return unpackMP3Resource(path, data)
+	case strings.HasSuffix(path, ".oggstr"):
+		return unpackOggResource(path, ".oggstr", ".ogg", data)
+	case strings.HasSuffix(path, ".ogvstr"):
+		return unpackOggResource(path, ".ogvstr", ".ogv", data)
+	case strings.HasSuffix(path, ".stex"):
+		return unpackStreamTexture(path, data)
+	case strings.HasSuffix(path, ".sample"):
+		return unpackSampleResource(path, data)
+	case strings.HasSuffix(path, ".tex"):
+		return unpackTextureResource(path, data)
 	default:
 		return nil
 	}

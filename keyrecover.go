@@ -111,7 +111,7 @@ func smallestEncryptedEntry(entries []packEntry) (packEntry, bool) {
 	var smallest packEntry
 	found := false
 	for _, entry := range entries {
-		if entry.flags&packFileEncrypted == 0 || entry.flags&packFileRemoval != 0 || entry.flags&packFileDelta != 0 || entry.size == 0 {
+		if entry.flags&packFileEncrypted == 0 || entry.flags&packFileRemoval != 0 || entry.size == 0 {
 			continue
 		}
 		if !found || entry.size < smallest.size {

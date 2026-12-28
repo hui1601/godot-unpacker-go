@@ -113,6 +113,17 @@ func locatePackStart(file *os.File) (uint64, error) {
 	if ok, err := hasPackMagicAt(file, 0); err == nil && ok {
 		return 0, nil
 	}
+	if sectionOffset, ok := findPlatformPckSection(file, size); ok {
+		for delta := uint64(0); delta < 8; delta++ {
+			offset := sectionOffset + delta
+			if offset >= size {
+				break
+			}
+			if ok, err := hasPackMagicAt(file, offset); err == nil && ok {
+				return offset, nil
+			}
+		}
+	}
 	if size < packFooterSize {
 		return 0, errors.New("invalid file header")
 	}
@@ -385,9 +396,6 @@ func fileFlagsName(flags uint32) string {
 }
 
 func validatePackEntryFlags(entry packEntry) error {
-	if entry.flags&packFileDelta != 0 {
-		return fmt.Errorf("%s: delta-encoded PCK files are not supported", entry.path)
-	}
 	if unknown := entry.flags &^ uint32(packFileEncrypted|packFileRemoval|packFileDelta); unknown != 0 {
 		return fmt.Errorf("%s: unsupported file flags %#x", entry.path, unknown)
 	}
@@ -413,16 +421,33 @@ func unpackEntries(file *os.File, pckPath, outputDir string, header packHeader, 
 		}
 
 		fmt.Printf("[%d/%d] File path: %s\n", i+1, len(entries), entry.path)
-		data, err := readPackEntryData(file, pckPath, header, entry, sparse, key)
+		storedData, err := readPackEntryData(file, pckPath, header, entry, sparse, key)
 		if err != nil {
 			return fmt.Errorf("reading %s: %w", entry.path, err)
 		}
-		if err := writeExportFile(outputPath, data); err != nil {
-			return err
-		}
-		sum := md5.Sum(data)
+		sum := md5.Sum(storedData)
 		if !bytes.Equal(sum[:], entry.md5) {
 			fmt.Printf("Warning: MD5 hash mismatch for file %s\n", outputPath)
+		}
+		data := storedData
+		if entry.flags&packFileDelta != 0 {
+			if sparse {
+				return fmt.Errorf("%s: delta patches in sparse bundles are not supported", entry.path)
+			}
+			oldData, err := os.ReadFile(outputPath)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return fmt.Errorf("%s: delta patch requires an existing base file at %s", entry.path, outputPath)
+				}
+				return fmt.Errorf("reading base file %s: %w", outputPath, err)
+			}
+			data, err = decodeGodotDelta(oldData, storedData)
+			if err != nil {
+				return fmt.Errorf("applying delta patch to %s: %w", entry.path, err)
+			}
+		}
+		if err := writeExportFile(outputPath, data); err != nil {
+			return err
 		}
 		if err := unpackDerivedResource(outputPath, data); err != nil {
 			return err

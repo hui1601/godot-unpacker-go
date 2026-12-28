@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
@@ -10,11 +11,16 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 func TestMP3PayloadBounds(t *testing.T) {
@@ -503,6 +509,479 @@ func TestELFDataRanges(t *testing.T) {
 	}
 }
 
+func TestDeltaPatchApplication(t *testing.T) {
+	oldData := []byte("old script content repeated repeated repeated 0123456789")
+	newData := []byte("new script content changed changed changed 0123456789 extended")
+	patch := encodeGodotDelta(t, oldData, newData)
+
+	dir := t.TempDir()
+	pckPath := filepath.Join(dir, "patch.pck")
+	entries := []fixtureEntry{{path: "res://script.gd", data: patch, flags: packFileDelta}}
+	if err := os.WriteFile(pckPath, buildPCK(t, packFormatVersionV4, packRelFilebase, entries), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	outDir := filepath.Join(dir, "out")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outDir, "script.gd"), oldData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := unpackPack(pckPath, outDir); err != nil {
+		t.Fatal(err)
+	}
+	checkExportedFile(t, filepath.Join(outDir, "script.gd"), newData)
+
+	err := unpackPack(pckPath, filepath.Join(dir, "missing-base"))
+	if err == nil || !strings.Contains(err.Error(), "requires an existing base file") {
+		t.Fatalf("unpackPack() without base error = %v, want missing base error", err)
+	}
+}
+
+func TestEncryptedDeltaPatch(t *testing.T) {
+	key := bytes.Repeat([]byte{0x2b}, decryptionKeySize)
+	oldData := []byte("old encrypted delta content repeated repeated")
+	newData := []byte("new encrypted delta content repeated modified")
+	patch := encodeGodotDelta(t, oldData, newData)
+
+	dir := t.TempDir()
+	pckPath := filepath.Join(dir, "patch.pck")
+	entries := []fixtureEntry{{path: "res://script.gd", data: patch, flags: packFileDelta | packFileEncrypted}}
+	spec := fixturePack{
+		version: packFormatVersionV4,
+		flags:   packRelFilebase,
+		entries: entries,
+		key:     key,
+	}
+	if err := os.WriteFile(pckPath, buildPCKWith(t, spec), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	outDir := filepath.Join(dir, "out")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outDir, "script.gd"), oldData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := unpackPackWithKey(pckPath, outDir, key); err != nil {
+		t.Fatal(err)
+	}
+	checkExportedFile(t, filepath.Join(outDir, "script.gd"), newData)
+}
+
+func TestUnpackOggResource(t *testing.T) {
+	dir := t.TempDir()
+	payload := []byte("OggS\x00\x02fake-ogg-payload")
+	data := make([]byte, 8+len(payload)+4)
+	binary.LittleEndian.PutUint32(data[4:8], uint32(len(payload)))
+	copy(data[8:], payload)
+	copy(data[8+len(payload):], []byte("RSRC"))
+
+	path := filepath.Join(dir, "music.oggstr")
+	if err := unpackOggResource(path, ".oggstr", ".ogg", data); err != nil {
+		t.Fatal(err)
+	}
+	checkExportedFile(t, filepath.Join(dir, "music.ogg"), payload)
+}
+
+func TestUnpackLegacyStreamTexture(t *testing.T) {
+	dir := t.TempDir()
+
+	pngPath := filepath.Join(dir, "packed.stex")
+	data := make([]byte, 20)
+	copy(data, "GDST")
+	binary.LittleEndian.PutUint16(data[4:6], 4)
+	binary.LittleEndian.PutUint16(data[8:10], 2)
+	binary.LittleEndian.PutUint32(data[16:20], stexFormatBitPng)
+	data = binary.LittleEndian.AppendUint32(data, 2)
+	chunks := [][]byte{[]byte("png-chunk-0"), []byte("png-chunk-1")}
+	for _, chunk := range chunks {
+		data = binary.LittleEndian.AppendUint32(data, uint32(len(chunk)))
+		data = append(data, chunk...)
+	}
+	if err := unpackStreamTexture(pngPath, data); err != nil {
+		t.Fatal(err)
+	}
+	for i, chunk := range chunks {
+		checkExportedFile(t, fmt.Sprintf("%s_%d.png", pngPath, i), chunk)
+	}
+
+	rawPath := filepath.Join(dir, "raw.stex")
+	raw := make([]byte, 20)
+	copy(raw, "GDST")
+	binary.LittleEndian.PutUint16(raw[4:6], 2)
+	binary.LittleEndian.PutUint16(raw[8:10], 1)
+	binary.LittleEndian.PutUint32(raw[16:20], 5) // RGBA8
+	raw = append(raw, 255, 0, 0, 255, 0, 255, 0, 255)
+	if err := unpackStreamTexture(rawPath, raw); err != nil {
+		t.Fatal(err)
+	}
+	img := decodePNGFile(t, rawPath+"_0.png")
+	if img.Bounds().Dx() != 2 || img.Bounds().Dy() != 1 {
+		t.Fatalf("decoded dimensions = %v, want 2x1", img.Bounds())
+	}
+	if got := color.NRGBAModel.Convert(img.At(0, 0)).(color.NRGBA); got != (color.NRGBA{R: 255, A: 255}) {
+		t.Fatalf("pixel (0,0) = %#v, want red", got)
+	}
+
+	gstfPath := filepath.Join(dir, "streamed.stex")
+	gstf := make([]byte, 0, 64)
+	gstf = append(gstf, "GSTF"...)
+	gstf = binary.LittleEndian.AppendUint32(gstf, 1)
+	gstf = binary.LittleEndian.AppendUint32(gstf, 1)
+	gstf = binary.LittleEndian.AppendUint32(gstf, 1)
+	gstf = binary.LittleEndian.AppendUint32(gstf, 4)
+	gstf = binary.LittleEndian.AppendUint32(gstf, 5) // RGBA8
+	gstf = binary.LittleEndian.AppendUint32(gstf, 0) // mipmaps
+	gstf = binary.LittleEndian.AppendUint32(gstf, 0) // offset
+	gstf = binary.LittleEndian.AppendUint32(gstf, 4) // size
+	gstf = binary.LittleEndian.AppendUint32(gstf, 0) // flags
+	gstf = binary.LittleEndian.AppendUint32(gstf, 0) // streaming min
+	gstf = binary.LittleEndian.AppendUint32(gstf, 0) // streaming max
+	gstf = binary.LittleEndian.AppendUint32(gstf, 0) // reserved
+	gstf = append(gstf, 0, 0, 255, 255)
+	if err := unpackStreamTexture(gstfPath, gstf); err != nil {
+		t.Fatal(err)
+	}
+	img = decodePNGFile(t, gstfPath+"_0.png")
+	if img.Bounds().Dx() != 1 || img.Bounds().Dy() != 1 {
+		t.Fatalf("decoded GSTF dimensions = %v, want 1x1", img.Bounds())
+	}
+}
+
+func TestUnpackSampleResource(t *testing.T) {
+	dir := t.TempDir()
+	pcm16 := []byte{1, 0, 2, 0, 3, 0, 4, 0}
+	for _, verMajor := range []uint32{3, 4} {
+		raw := buildSampleResourceFixture(verMajor, 1, 8000, true, pcm16)
+		path := filepath.Join(dir, fmt.Sprintf("sound-v%d.sample", verMajor))
+		if err := unpackSampleResource(path, raw); err != nil {
+			t.Fatal(err)
+		}
+		wav, err := os.ReadFile(strings.TrimSuffix(path, ".sample") + ".wav")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.HasPrefix(wav, []byte("RIFF")) || len(wav) < 44+len(pcm16) {
+			t.Fatalf("invalid WAV output for v%d", verMajor)
+		}
+		if channels := binary.LittleEndian.Uint16(wav[22:24]); channels != 2 {
+			t.Fatalf("channels = %d, want 2", channels)
+		}
+		if rate := binary.LittleEndian.Uint32(wav[24:28]); rate != 8000 {
+			t.Fatalf("sample rate = %d, want 8000", rate)
+		}
+		if bits := binary.LittleEndian.Uint16(wav[34:36]); bits != 16 {
+			t.Fatalf("bits per sample = %d, want 16", bits)
+		}
+		if !bytes.Equal(wav[44:], pcm16) {
+			t.Fatalf("WAV PCM data = %v, want %v", wav[44:], pcm16)
+		}
+	}
+
+	raw8 := buildSampleResourceFixture(4, 0, 22050, false, []byte{0x80, 0x7f})
+	path8 := filepath.Join(dir, "sound8.sample")
+	if err := unpackSampleResource(path8, raw8); err != nil {
+		t.Fatal(err)
+	}
+	wav8, err := os.ReadFile(strings.TrimSuffix(path8, ".sample") + ".wav")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(wav8[44:], []byte{0x00, 0xff}) {
+		t.Fatalf("8-bit WAV PCM data = %v, want [0 255]", wav8[44:])
+	}
+}
+
+func buildSampleResourceFixture(verMajor uint32, format, rate int32, stereo bool, pcm []byte) []byte {
+	appendUString := func(buf []byte, value string) []byte {
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(value)+1))
+		buf = append(buf, value...)
+		return append(buf, 0)
+	}
+
+	var buf []byte
+	buf = append(buf, "RSRC"...)
+	buf = binary.LittleEndian.AppendUint32(buf, 0) // big endian
+	buf = binary.LittleEndian.AppendUint32(buf, 0) // real64
+	buf = binary.LittleEndian.AppendUint32(buf, verMajor)
+	buf = binary.LittleEndian.AppendUint32(buf, 8)
+	buf = binary.LittleEndian.AppendUint32(buf, 6)
+	buf = appendUString(buf, "AudioStreamWAV")
+	buf = binary.LittleEndian.AppendUint64(buf, 0) // importmd_ofs
+	if verMajor >= 4 {
+		buf = binary.LittleEndian.AppendUint32(buf, 0) // flags
+		buf = binary.LittleEndian.AppendUint64(buf, 0) // uid
+		buf = append(buf, make([]byte, 11*4)...)
+	} else {
+		buf = append(buf, make([]byte, 14*4)...)
+	}
+
+	stringsTable := []string{"data", "format", "mix_rate", "stereo"}
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(stringsTable)))
+	for _, name := range stringsTable {
+		buf = appendUString(buf, name)
+	}
+	buf = binary.LittleEndian.AppendUint32(buf, 0) // external resources
+	buf = binary.LittleEndian.AppendUint32(buf, 1) // internal resources
+	buf = appendUString(buf, "local://AudioStreamWAV_1")
+	offsetPos := len(buf)
+	buf = binary.LittleEndian.AppendUint64(buf, 0)
+	mainOffset := uint64(len(buf))
+	binary.LittleEndian.PutUint64(buf[offsetPos:offsetPos+8], mainOffset)
+
+	buf = appendUString(buf, "AudioStreamWAV")
+	buf = binary.LittleEndian.AppendUint32(buf, 4)
+	buf = binary.LittleEndian.AppendUint32(buf, 0) // data
+	buf = binary.LittleEndian.AppendUint32(buf, 31)
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(pcm)))
+	buf = append(buf, pcm...)
+	if pad := (4 - len(pcm)%4) % 4; pad > 0 {
+		buf = append(buf, make([]byte, pad)...)
+	}
+	buf = binary.LittleEndian.AppendUint32(buf, 1) // format
+	buf = binary.LittleEndian.AppendUint32(buf, 3)
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(format))
+	buf = binary.LittleEndian.AppendUint32(buf, 2) // mix_rate
+	buf = binary.LittleEndian.AppendUint32(buf, 3)
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(rate))
+	buf = binary.LittleEndian.AppendUint32(buf, 3) // stereo
+	buf = binary.LittleEndian.AppendUint32(buf, 2)
+	if stereo {
+		buf = binary.LittleEndian.AppendUint32(buf, 1)
+	} else {
+		buf = binary.LittleEndian.AppendUint32(buf, 0)
+	}
+	return append(buf, "RSRC"...)
+}
+
+func TestUnpackGodot2TextureResource(t *testing.T) {
+	dir := t.TempDir()
+	var raw []byte
+	raw = append(raw, "RSRC"...)
+	raw = binary.LittleEndian.AppendUint32(raw, 0)
+	raw = binary.LittleEndian.AppendUint32(raw, 0)
+	raw = binary.LittleEndian.AppendUint32(raw, 2)
+	raw = binary.LittleEndian.AppendUint32(raw, 1)
+	raw = binary.LittleEndian.AppendUint32(raw, 1)
+	raw = appendTestUString(raw, "ImageTexture")
+	raw = binary.LittleEndian.AppendUint64(raw, 0)
+	raw = append(raw, make([]byte, 14*4)...)
+	raw = binary.LittleEndian.AppendUint32(raw, 2)
+	raw = appendTestUString(raw, "flags")
+	raw = appendTestUString(raw, "image")
+	raw = binary.LittleEndian.AppendUint32(raw, 0) // external resources
+	raw = binary.LittleEndian.AppendUint32(raw, 1) // internal resources
+	raw = appendTestUString(raw, "local://ImageTexture_1")
+	offsetPos := len(raw)
+	raw = binary.LittleEndian.AppendUint64(raw, 0)
+	mainOffset := uint64(len(raw))
+	binary.LittleEndian.PutUint64(raw[offsetPos:offsetPos+8], mainOffset)
+
+	raw = appendTestUString(raw, "ImageTexture")
+	raw = binary.LittleEndian.AppendUint32(raw, 2)
+	raw = binary.LittleEndian.AppendUint32(raw, 0) // flags
+	raw = binary.LittleEndian.AppendUint32(raw, 3)
+	raw = binary.LittleEndian.AppendUint32(raw, 0)
+	raw = binary.LittleEndian.AppendUint32(raw, 1) // image
+	raw = binary.LittleEndian.AppendUint32(raw, 21)
+	raw = binary.LittleEndian.AppendUint32(raw, 1) // raw encoding
+	raw = binary.LittleEndian.AppendUint32(raw, 2) // width
+	raw = binary.LittleEndian.AppendUint32(raw, 1) // height
+	raw = binary.LittleEndian.AppendUint32(raw, 0) // mipmaps
+	raw = binary.LittleEndian.AppendUint32(raw, 4) // RGBA
+	raw = binary.LittleEndian.AppendUint32(raw, 8)
+	raw = append(raw, 255, 0, 0, 255, 0, 255, 0, 255)
+
+	path := filepath.Join(dir, "tex.tex")
+	if err := unpackTextureResource(path, raw); err != nil {
+		t.Fatal(err)
+	}
+	img := decodePNGFile(t, path+"_0.png")
+	if img.Bounds().Dx() != 2 || img.Bounds().Dy() != 1 {
+		t.Fatalf("decoded texture dimensions = %v, want 2x1", img.Bounds())
+	}
+}
+
+func appendTestUString(buf []byte, value string) []byte {
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(value)+1))
+	buf = append(buf, value...)
+	return append(buf, 0)
+}
+
+func TestUnpackZipExport(t *testing.T) {
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "export.zip")
+	file, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer := zip.NewWriter(file)
+	entry, err := writer.Create("hello.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := entry.Write([]byte("zip hello")); err != nil {
+		t.Fatal(err)
+	}
+	entry, err = writer.Create("nested/data.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := entry.Write([]byte{1, 2, 3}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	outDir := filepath.Join(dir, "out")
+	if err := unpackInput(zipPath, outDir, nil); err != nil {
+		t.Fatal(err)
+	}
+	checkExportedFile(t, filepath.Join(outDir, "hello.txt"), []byte("zip hello"))
+	checkExportedFile(t, filepath.Join(outDir, "nested", "data.bin"), []byte{1, 2, 3})
+}
+
+func TestUnpackAPKZipWithSparsePCK(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte("apk sparse data")
+	entries := []fixtureEntry{{path: "res://assets/note.txt", data: data}}
+	pck := buildPCK(t, packFormatVersionV4, packRelFilebase|packSparseBundle, entries)
+
+	apkPath := filepath.Join(dir, "game.apk")
+	file, err := os.Create(apkPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer := zip.NewWriter(file)
+	for name, content := range map[string][]byte{
+		"assets/assets.sparsepck": pck,
+		"assets/assets/note.txt":  data,
+	} {
+		entry, err := writer.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := entry.Write(content); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	outDir := filepath.Join(dir, "out")
+	if err := unpackInput(apkPath, outDir, nil); err != nil {
+		t.Fatal(err)
+	}
+	checkExportedFile(t, filepath.Join(outDir, "assets", "note.txt"), data)
+}
+
+func TestUnpackEmbeddedELFPCKSection(t *testing.T) {
+	dir := t.TempDir()
+	entries := []fixtureEntry{{path: "res://elf.txt", data: []byte("elf pck data")}}
+	pck := buildPCK(t, packFormatVersionV4, packRelFilebase, entries)
+	const pckOffset = 512
+	data := make([]byte, pckOffset+len(pck))
+	copy(data[:4], "\x7fELF")
+	data[4] = 2
+	data[5] = 1
+	binary.LittleEndian.PutUint64(data[0x28:0x30], 128)
+	binary.LittleEndian.PutUint16(data[0x3a:0x3c], 64)
+	binary.LittleEndian.PutUint16(data[0x3c:0x3e], 3)
+	binary.LittleEndian.PutUint16(data[0x3e:0x40], 1)
+
+	shstr := []byte("\x00.shstrtab\x00pck\x00")
+	copy(data[448:], shstr)
+	dataSection := data[128+64 : 128+128]
+	binary.LittleEndian.PutUint32(dataSection[0:4], 1)
+	binary.LittleEndian.PutUint32(dataSection[4:8], 3)
+	binary.LittleEndian.PutUint64(dataSection[24:32], 448)
+	binary.LittleEndian.PutUint64(dataSection[32:40], uint64(len(shstr)))
+	pckSection := data[128+128 : 128+192]
+	binary.LittleEndian.PutUint32(pckSection[0:4], 11)
+	binary.LittleEndian.PutUint32(pckSection[4:8], 1)
+	binary.LittleEndian.PutUint64(pckSection[24:32], pckOffset)
+	binary.LittleEndian.PutUint64(pckSection[32:40], uint64(len(pck)))
+	copy(data[pckOffset:], pck)
+
+	fakePath := filepath.Join(dir, "game.elf")
+	if err := os.WriteFile(fakePath, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outDir := filepath.Join(dir, "out")
+	if err := unpackPack(fakePath, outDir); err != nil {
+		t.Fatal(err)
+	}
+	checkExportedFile(t, filepath.Join(outDir, "elf.txt"), entries[0].data)
+}
+
+func TestUnpackEmbeddedPEPCKSection(t *testing.T) {
+	dir := t.TempDir()
+	entries := []fixtureEntry{{path: "res://pe.txt", data: []byte("pe pck data")}}
+	pck := buildPCK(t, packFormatVersionV4, packRelFilebase, entries)
+	const pckOffset = 0x200
+	data := make([]byte, pckOffset+len(pck))
+	copy(data[:2], "MZ")
+	binary.LittleEndian.PutUint32(data[0x3c:0x40], 0x80)
+
+	const peOffset = 0x80
+	copy(data[peOffset:], "PE\x00\x00")
+	binary.LittleEndian.PutUint16(data[peOffset+6:peOffset+8], 1)   // number of sections
+	binary.LittleEndian.PutUint16(data[peOffset+20:peOffset+22], 0) // optional header size
+	sectionOffset := peOffset + 24
+	copy(data[sectionOffset:sectionOffset+3], "pck")
+	binary.LittleEndian.PutUint32(data[sectionOffset+16:sectionOffset+20], uint32(len(pck)))
+	binary.LittleEndian.PutUint32(data[sectionOffset+20:sectionOffset+24], pckOffset)
+	copy(data[pckOffset:], pck)
+
+	fakePath := filepath.Join(dir, "game.exe")
+	if err := os.WriteFile(fakePath, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outDir := filepath.Join(dir, "out")
+	if err := unpackPack(fakePath, outDir); err != nil {
+		t.Fatal(err)
+	}
+	checkExportedFile(t, filepath.Join(outDir, "pe.txt"), entries[0].data)
+}
+
+func decodePNGFile(t *testing.T, path string) image.Image {
+	t.Helper()
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	img, err := png.Decode(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return img
+}
+
+func encodeGodotDelta(t *testing.T, oldData, newData []byte) []byte {
+	t.Helper()
+	encoder, err := zstd.NewWriter(nil, zstd.WithEncoderDictRaw(0, oldData))
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame := encoder.EncodeAll(newData, nil)
+	encoder.Close()
+	out := append([]byte("GDDL"), 1)
+	out = append(out, frame...)
+	return out
+}
+
 func TestUnpackRejectsUnsupportedFlags(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -511,16 +990,16 @@ func TestUnpackRejectsUnsupportedFlags(t *testing.T) {
 		wantErr string
 	}{
 		{
-			name:    "delta file",
-			flags:   packRelFilebase,
-			entries: []fixtureEntry{{path: "res://a.txt", data: []byte("a"), flags: packFileDelta}},
-			wantErr: "delta-encoded",
-		},
-		{
 			name:    "unknown pack flag",
 			flags:   packRelFilebase | (1 << 10),
 			entries: []fixtureEntry{{path: "res://a.txt", data: []byte("a")}},
 			wantErr: "unsupported pack flags",
+		},
+		{
+			name:    "unknown file flag",
+			flags:   packRelFilebase,
+			entries: []fixtureEntry{{path: "res://a.txt", data: []byte("a"), flags: 1 << 10}},
+			wantErr: "unsupported file flags",
 		},
 	}
 	for _, tt := range tests {
