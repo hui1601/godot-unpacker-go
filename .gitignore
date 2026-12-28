@@ -1,0 +1,11 @@
+# Build output
+/godot-unpacker-go
+
+# Local unpacking output
+/export/
+
+# Local PCK test files
+*.pck
+
+# IDE metadata
+.idea/
