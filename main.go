@@ -2,9 +2,9 @@ package main
 
 import (
 	"bytes"
-	"crypto/md5"
 	"encoding/binary"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -13,9 +13,9 @@ import (
 )
 
 const (
-	packMagic         = "GDPC"
-	packFormatVersion = 2
-	exportDir         = "export"
+	exportDir              = "export"
+	envScriptEncryptionKey = "GODOT_SCRIPT_ENCRYPTION_KEY"
+	envPCKKey              = "GODOT_PCK_KEY"
 )
 
 // GST2 header layout (Godot CompressedTexture2D):
@@ -49,210 +49,51 @@ var (
 	mp3FrameSync = []byte{0xff, 0xfb}
 )
 
-type packHeader struct {
-	formatVersion uint32
-	engineVersion [3]uint32
-	flags         uint32
-	filesBase     uint64
-	numFiles      uint32
-}
-
-type packEntry struct {
-	path   string
-	offset uint64
-	size   uint64
-	md5    []byte
+type cliOptions struct {
+	pckPath string
+	key     []byte
 }
 
 func main() {
-	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "Usage: godot-unpacker <pck file>")
+	options, err := parseCLIOptions(os.Args[1:])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
-	if err := unpackPack(os.Args[1]); err != nil {
+	if err := unpackPackWithKey(options.pckPath, exportDir, options.key); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
 }
 
-func unpackPack(pckPath string) error {
-	file, err := os.Open(pckPath)
+func parseCLIOptions(args []string) (cliOptions, error) {
+	var keyText string
+	flags := flag.NewFlagSet("godot-unpacker", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	flags.StringVar(&keyText, "key", "", "PCK decryption key (64 hex characters or base64)")
+	flags.StringVar(&keyText, "k", "", "alias for -key")
+	if err := flags.Parse(args); err != nil {
+		return cliOptions{}, fmt.Errorf("%w\nusage: godot-unpacker [-key <key>] <pck file>", err)
+	}
+	if flags.NArg() != 1 {
+		return cliOptions{}, errors.New("usage: godot-unpacker [-key <key>] <pck file>")
+	}
+
+	if keyText == "" {
+		keyText = os.Getenv(envScriptEncryptionKey)
+	}
+	if keyText == "" {
+		keyText = os.Getenv(envPCKKey)
+	}
+	key, err := parseDecryptionKey(keyText)
 	if err != nil {
-		return err
+		return cliOptions{}, err
 	}
-	defer file.Close()
-
-	header, err := readPackHeader(file)
-	if err != nil {
-		return err
-	}
-	printPackHeader(header)
-	if err := validatePackHeader(header); err != nil {
-		return err
-	}
-
-	entries, err := readFileTable(file, header.numFiles)
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		printPackEntry(entry)
-	}
-	fmt.Printf("Files base: %x\n", header.filesBase)
-	return unpackEntries(file, header.filesBase, entries)
+	return cliOptions{pckPath: flags.Arg(0), key: key}, nil
 }
 
-func readPackHeader(r io.Reader) (packHeader, error) {
-	var header packHeader
-	magic := make([]byte, len(packMagic))
-	if _, err := io.ReadFull(r, magic); err != nil {
-		return header, fmt.Errorf("reading header magic: %w", err)
-	}
-	if string(magic) != packMagic {
-		return header, errors.New("invalid file header")
-	}
-
-	var err error
-	if header.formatVersion, err = readUint32(r); err != nil {
-		return header, fmt.Errorf("reading format version: %w", err)
-	}
-	for i := range header.engineVersion {
-		if header.engineVersion[i], err = readUint32(r); err != nil {
-			return header, fmt.Errorf("reading engine version: %w", err)
-		}
-	}
-	if header.flags, err = readUint32(r); err != nil {
-		return header, fmt.Errorf("reading flags: %w", err)
-	}
-	if header.filesBase, err = readUint64(r); err != nil {
-		return header, fmt.Errorf("reading files base: %w", err)
-	}
-	const reservedHeaderBytes = 16 * 4
-	if err := discardN(r, reservedHeaderBytes); err != nil {
-		return header, fmt.Errorf("skipping reserved header: %w", err)
-	}
-	if header.numFiles, err = readUint32(r); err != nil {
-		return header, fmt.Errorf("reading file count: %w", err)
-	}
-	return header, nil
-}
-
-func validatePackHeader(header packHeader) error {
-	if header.formatVersion != packFormatVersion {
-		return fmt.Errorf("unsupported PCK file version: %d", header.formatVersion)
-	}
-	if header.flags != 0 {
-		return fmt.Errorf("unsupported pack flags: %#x", header.flags)
-	}
-	return nil
-}
-
-func printPackHeader(header packHeader) {
-	fmt.Println("PCK file version:", header.formatVersion)
-	fmt.Printf("Engine version: %d.%d.%d\n",
-		header.engineVersion[0], header.engineVersion[1], header.engineVersion[2])
-	if header.flags == 0 {
-		fmt.Println("Flags: None")
-	} else {
-		fmt.Printf("Flags: %#x\n", header.flags)
-	}
-	fmt.Println("Number of files:", header.numFiles)
-	fmt.Println()
-}
-
-func readFileTable(r io.Reader, numFiles uint32) ([]packEntry, error) {
-	entries := make([]packEntry, 0, int(numFiles))
-	for i := uint32(0); i < numFiles; i++ {
-		entry, err := readPackEntry(r)
-		if err != nil {
-			return nil, fmt.Errorf("reading file entry %d/%d: %w", i+1, numFiles, err)
-		}
-		entries = append(entries, entry)
-	}
-	return entries, nil
-}
-
-func readPackEntry(r io.Reader) (packEntry, error) {
-	var entry packEntry
-	pathLen, err := readUint32(r)
-	if err != nil {
-		return entry, fmt.Errorf("reading path length: %w", err)
-	}
-	pathBytes := make([]byte, pathLen)
-	if _, err := io.ReadFull(r, pathBytes); err != nil {
-		return entry, fmt.Errorf("reading path: %w", err)
-	}
-	entry.path = strings.Trim(string(pathBytes), "\x00")
-
-	if padding := (4 - pathLen%4) % 4; padding > 0 {
-		if err := discardN(r, int64(padding)); err != nil {
-			return entry, fmt.Errorf("skipping path padding: %w", err)
-		}
-	}
-	if entry.offset, err = readUint64(r); err != nil {
-		return entry, fmt.Errorf("reading offset: %w", err)
-	}
-	if entry.size, err = readUint64(r); err != nil {
-		return entry, fmt.Errorf("reading size: %w", err)
-	}
-	entry.md5 = make([]byte, md5.Size)
-	if _, err := io.ReadFull(r, entry.md5); err != nil {
-		return entry, fmt.Errorf("reading md5: %w", err)
-	}
-	flags, err := readUint32(r)
-	if err != nil {
-		return entry, fmt.Errorf("reading file flags: %w", err)
-	}
-	if flags != 0 {
-		return entry, fmt.Errorf("unsupported file flags %#x for %s", flags, entry.path)
-	}
-	return entry, nil
-}
-
-func printPackEntry(entry packEntry) {
-	fmt.Println("File path:", entry.path)
-	fmt.Println("File offset:", entry.offset)
-	fmt.Println("File size:", entry.size)
-	fmt.Printf("MD5 hash: %x\n", entry.md5)
-	fmt.Println("File flags: None")
-	fmt.Println()
-}
-
-func unpackEntries(file *os.File, filesBase uint64, entries []packEntry) error {
-	for i, entry := range entries {
-		fmt.Printf("[%d/%d] File path: %s\n", i+1, len(entries), entry.path)
-		data, err := readPackEntryData(file, filesBase, entry)
-		if err != nil {
-			return fmt.Errorf("reading %s: %w", entry.path, err)
-		}
-		outputPath := exportPath(entry.path)
-		if err := writeExportFile(outputPath, data); err != nil {
-			return err
-		}
-		sum := md5.Sum(data)
-		if !bytes.Equal(sum[:], entry.md5) {
-			fmt.Printf("Warning: MD5 hash mismatch for file %s\n", outputPath)
-		}
-		if err := unpackDerivedResource(outputPath, data); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func readPackEntryData(file *os.File, filesBase uint64, entry packEntry) ([]byte, error) {
-	if _, err := file.Seek(int64(filesBase+entry.offset), io.SeekStart); err != nil {
-		return nil, err
-	}
-	data := make([]byte, entry.size)
-	if _, err := io.ReadFull(file, data); err != nil {
-		return nil, err
-	}
-	return data, nil
-}
-
-func exportPath(packPath string) string {
-	return filepath.Join(exportDir, strings.TrimPrefix(packPath, "res://"))
+func exportPath(outputDir, packPath string) string {
+	return filepath.Join(outputDir, strings.TrimPrefix(packPath, "res://"))
 }
 
 func writeExportFile(path string, data []byte) error {
@@ -261,6 +102,13 @@ func writeExportFile(path string, data []byte) error {
 	}
 	if err := os.WriteFile(path, data, 0o644); err != nil {
 		return fmt.Errorf("writing %s: %w", path, err)
+	}
+	return nil
+}
+
+func removeExportedFile(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("removing %s: %w", path, err)
 	}
 	return nil
 }
@@ -370,25 +218,4 @@ func mp3PayloadBounds(data []byte) (start, end int, ok bool) {
 		}
 	}
 	return start, end, true
-}
-
-func readUint32(r io.Reader) (uint32, error) {
-	var buf [4]byte
-	if _, err := io.ReadFull(r, buf[:]); err != nil {
-		return 0, err
-	}
-	return binary.LittleEndian.Uint32(buf[:]), nil
-}
-
-func readUint64(r io.Reader) (uint64, error) {
-	var buf [8]byte
-	if _, err := io.ReadFull(r, buf[:]); err != nil {
-		return 0, err
-	}
-	return binary.LittleEndian.Uint64(buf[:]), nil
-}
-
-func discardN(r io.Reader, n int64) error {
-	_, err := io.CopyN(io.Discard, r, n)
-	return err
 }
